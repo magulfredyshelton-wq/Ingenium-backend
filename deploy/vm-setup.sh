@@ -85,7 +85,7 @@ docker compose up -d --build
 
 # cópia de segurança diária às 03:00
 CRON="0 3 * * * bash $DEPLOY_DIR/backup.sh >/dev/null 2>&1"
-( crontab -l 2>/dev/null | grep -v 'deploy/backup.sh' ; echo "$CRON" ) | crontab -
+{ crontab -l 2>/dev/null | grep -v 'deploy/backup.sh' || true; echo "$CRON"; } | crontab -
 
 say "À espera que a API responda em https://$API_DOMAIN/api/health ..."
 for i in $(seq 1 60); do
