@@ -1,0 +1,72 @@
+services:
+  # Ingenium na VM do Google Cloud: base de dados + backend + HTTPS (Caddy) + TURN (chamadas)
+  # Uso (dentro da pasta deploy):  docker compose up -d --build
+  services:
+    db:
+      image: pgvector/pgvector:pg16          # PostgreSQL 16 já com a extensão "vector" (RAG)
+      restart: unless-stopped
+      environment:
+        POSTGRES_DB: ${DB_NAME:-ingenium}
+        POSTGRES_USER: ${DB_USER}
+        POSTGRES_PASSWORD: ${DB_PASSWORD}
+      volumes:
+        - db-data:/var/lib/postgresql/data
+      healthcheck:
+        test: [ "CMD-SHELL", "pg_isready -U ${DB_USER} -d ${DB_NAME:-ingenium}" ]
+        interval: 10s
+        timeout: 5s
+        retries: 10
+      # a base de dados NÃO fica exposta à internet (só o backend lhe chega)
+
+    api:
+      build: ..                               # usa o Dockerfile da raiz do backend
+      restart: unless-stopped
+      depends_on:
+        db:
+          condition: service_healthy
+      env_file: .env
+      environment:
+        DB_URL: jdbc:postgresql://db:5432/${DB_NAME:-ingenium}
+        PORT: 8080
+        # a VM tem mais memória do que o Render: sobe os limites da JVM
+        JAVA_TOOL_OPTIONS: ${JAVA_OPTS:--Xmx1g -XX:MaxMetaspaceSize=256m -XX:+UseG1GC}
+      expose:
+        - "8080"
+
+    caddy:
+      image: caddy:2
+      restart: unless-stopped
+      depends_on:
+        - api
+      ports:
+        - "80:80"
+        - "443:443"
+      environment:
+        API_DOMAIN: ${API_DOMAIN}
+      volumes:
+        - ./Caddyfile:/etc/caddy/Caddyfile:ro
+        - caddy-data:/data
+        - caddy-config:/config
+
+    # Servidor TURN: necessário para as chamadas funcionarem entre redes diferentes (dados móveis, etc.)
+    turn:
+      image: coturn/coturn:4.6
+      restart: unless-stopped
+      network_mode: host
+      command:
+        - -n
+        - --log-file=stdout
+        - --listening-port=3478
+        - --min-port=49160
+        - --max-port=49200
+        - --fingerprint
+        - --lt-cred-mech
+        - --realm=${API_DOMAIN}
+        - --user=${TURN_USERNAME}:${TURN_CREDENTIAL}
+        - --external-ip=${VM_PUBLIC_IP}
+        - --no-cli
+
+  volumes:
+    db-data:
+    caddy-data:
+    caddy-config:

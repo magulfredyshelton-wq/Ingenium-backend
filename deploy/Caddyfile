@@ -1,0 +1,7 @@
+# HTTPS automático (Let's Encrypt) para o backend.
+# API_DOMAIN vem do .env, ex.: api.34-89-12-7.sslip.io  ou  api.ingenium.co.mz
+{$API_DOMAIN} {
+	encode gzip
+	# WebSockets (/ws do chat e /call das chamadas) passam automaticamente
+	reverse_proxy api:8080
+}
