@@ -2,7 +2,8 @@
 # =====================================================================
 #  Corre DENTRO da VM (o gcp-setup.sh chama-o sozinho, com sudo).
 #  1.ª vez: pede as chaves e cria o deploy/.env (os outros segredos são gerados aqui).
-#  Sempre: (re)constrói e arranca a base de dados, o backend, o HTTPS e o TURN.
+#  RESET_KEYS=1: volta a pedir as chaves e actualiza o .env (o resto fica igual).
+#  Sempre: acerta a senha da base de dados com o .env, (re)constrói e arranca tudo.
 # =====================================================================
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -24,11 +25,23 @@ API_DOMAIN="api.$DASHED.sslip.io"
 ask()    { local v; read -rp "$1" v; printf '%s' "$v"; }
 secret() { local v; read -rsp "$1" v; echo >&2; printf '%s' "$v"; }
 
-if [[ ! -f .env ]]; then
-  say "Configuração (só desta vez). As chaves que escreves não aparecem no ecrã."
-  echo "Deixa em branco o que não tiveres agora (podes editar depois: sudo nano $DEPLOY_DIR/.env)."
-  echo
+# grava/actualiza KEY="valor" no .env (sem estragar caracteres especiais)
+set_env() {
+  local key="$1" value="$2"
+  touch .env
+  KEY="$key" VALUE="$value" awk '
+    BEGIN { k = ENVIRON["KEY"]; v = ENVIRON["VALUE"]; done = 0 }
+    index($0, k "=") == 1 { print k "=\"" v "\""; done = 1; next }
+    { print }
+    END { if (!done) print k "=\"" v "\"" }
+  ' .env > .env.tmp && mv .env.tmp .env
+  chmod 600 .env
+}
 
+prompt_keys() {
+  echo "As chaves que escreves/colas não aparecem no ecrã (é normal)."
+  echo "Deixa em branco o que não tiveres agora (podes repetir depois com: bash deploy/gcp-setup.sh --keys)."
+  echo
   GEMINI_API_KEY="$(secret 'Chave do Gemini (GEMINI_API_KEY): ')"
   B2_PUBLIC_KEY_ID="$(ask 'Backblaze — keyID do bucket PÚBLICO: ')"
   B2_PUBLIC_APP_KEY="$(secret 'Backblaze — applicationKey do bucket PÚBLICO: ')"
@@ -37,6 +50,21 @@ if [[ ! -f .env ]]; then
   MAIL_USER="$(ask 'Gmail que envia os emails (ex.: ingenium@gmail.com): ')"
   MAIL_PASSWORD="$(secret 'Palavra-passe de app desse Gmail (16 letras): ')"
   MAIL_PASSWORD="${MAIL_PASSWORD// /}"
+}
+
+save_keys() {
+  set_env GEMINI_API_KEY "$GEMINI_API_KEY"
+  set_env B2_PUBLIC_KEY_ID "$B2_PUBLIC_KEY_ID"
+  set_env B2_PUBLIC_APP_KEY "$B2_PUBLIC_APP_KEY"
+  set_env B2_PRIVATE_KEY_ID "$B2_PRIVATE_KEY_ID"
+  set_env B2_PRIVATE_APP_KEY "$B2_PRIVATE_APP_KEY"
+  set_env MAIL_USER "$MAIL_USER"
+  set_env MAIL_PASSWORD "$MAIL_PASSWORD"
+}
+
+if [[ ! -f .env ]]; then
+  say "Configuração (só desta vez)"
+  prompt_keys
 
   echo
   echo "Domínio(s) do frontend que podem falar com a API."
@@ -57,16 +85,7 @@ DB_PASSWORD="$(openssl rand -hex 24)"
 
 JWT_SECRET="$(openssl rand -hex 48)"
 
-GEMINI_API_KEY="$GEMINI_API_KEY"
 GEMINI_CHAT_MODEL="gemini-3.6-flash"
-
-B2_PUBLIC_KEY_ID="$B2_PUBLIC_KEY_ID"
-B2_PUBLIC_APP_KEY="$B2_PUBLIC_APP_KEY"
-B2_PRIVATE_KEY_ID="$B2_PRIVATE_KEY_ID"
-B2_PRIVATE_APP_KEY="$B2_PRIVATE_APP_KEY"
-
-MAIL_USER="$MAIL_USER"
-MAIL_PASSWORD="$MAIL_PASSWORD"
 
 TURN_USERNAME="ingenium"
 TURN_CREDENTIAL="$(openssl rand -hex 16)"
@@ -74,11 +93,37 @@ TURN_URLS="turn:$IP:3478?transport=udp,turn:$IP:3478?transport=tcp"
 
 JAVA_OPTS="-Xmx1g -XX:MaxMetaspaceSize=256m -XX:+UseG1GC"
 EOF
-  chmod 600 .env
+  save_keys
   say ".env criado"
+elif [[ "${RESET_KEYS:-0}" == "1" ]]; then
+  say "Novas chaves (o resto do .env fica igual)"
+  prompt_keys
+  save_keys
+  say ".env actualizado"
 else
   say "Já existe .env: mantenho as tuas chaves"
 fi
+
+# sem Gmail, os códigos de verificação vão para o log (senão a API não arranca)
+set -a; source .env; set +a
+if [[ -z "${MAIL_USER:-}" && -z "${BREVO_API_KEY:-}" ]]; then
+  set_env MAIL_LOG_CODES "true"
+  echo "Aviso: sem Gmail configurado — os códigos de verificação ficam no log da API."
+else
+  set_env MAIL_LOG_CODES "false"
+fi
+set -a; source .env; set +a
+
+# a base de dados guarda a senha da 1.ª vez: acerta-a com a do .env (evita erros de login)
+say "Base de dados"
+docker compose up -d db
+for i in $(seq 1 30); do
+  docker compose exec -T db pg_isready -U "$DB_USER" -d "$DB_NAME" >/dev/null 2>&1 && break
+  sleep 2
+done
+docker compose exec -T db psql -q -U "$DB_USER" -d "$DB_NAME" \
+  -c "ALTER USER \"$DB_USER\" PASSWORD '$DB_PASSWORD';" >/dev/null
+echo "Senha da base de dados sincronizada com o .env"
 
 say "A construir e arrancar (a 1.ª vez demora 5-10 min: o Maven descarrega tudo)"
 docker compose up -d --build
@@ -87,17 +132,21 @@ docker compose up -d --build
 CRON="0 3 * * * bash $DEPLOY_DIR/backup.sh >/dev/null 2>&1"
 { crontab -l 2>/dev/null | grep -v 'deploy/backup.sh' || true; echo "$CRON"; } | crontab -
 
-say "À espera que a API responda em https://$API_DOMAIN/api/health ..."
+say "À espera que a API arranque (normalmente 1-2 min; não carregues em Ctrl+C)"
 for i in $(seq 1 60); do
   if curl -fsS "https://$API_DOMAIN/api/health" >/dev/null 2>&1; then
+    echo
     say "API no ar: https://$API_DOMAIN"
     curl -s "https://$API_DOMAIN/api/health"; echo
     exit 0
   fi
+  # se o contentor da API parou, não vale a pena esperar
+  if [[ "$(docker compose ps --status exited -q api)" != "" ]]; then break; fi
+  printf '.'
   sleep 10
 done
 
 echo
-echo "A API ainda não respondeu. Vê o que se passa com:"
-echo "  cd $DEPLOY_DIR && sudo docker compose logs --tail=100 api"
+echo "A API ainda não respondeu. Últimas linhas do log:"
+docker compose logs --tail=40 api || true
 exit 1

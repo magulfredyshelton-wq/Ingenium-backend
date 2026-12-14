@@ -6,6 +6,7 @@
 #
 #     bash deploy/gcp-setup.sh            # primeira vez: cria a VM e publica
 #     bash deploy/gcp-setup.sh --update   # depois: envia o código novo e reconstrói
+#     bash deploy/gcp-setup.sh --keys     # como --update, mas volta a pedir as chaves (Gemini, Backblaze, Gmail)
 #
 #  Cria: IP fixo, regras de firewall, VM Ubuntu com Docker, e na VM:
 #  PostgreSQL 16 + pgvector, o backend Spring, HTTPS automático (Caddy) e TURN.
@@ -19,7 +20,9 @@ REGION="${ZONE%-*}"
 MACHINE="${MACHINE:-e2-medium}"          # 2 vCPU, 4 GB
 IP_NAME="${VM}-ip"
 UPDATE=false
+RESET_KEYS=0
 [[ "${1:-}" == "--update" ]] && UPDATE=true
+[[ "${1:-}" == "--keys" ]] && UPDATE=true && RESET_KEYS=1
 
 say()  { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 fail() { printf '\n\033[1;31mERRO: %s\033[0m\n' "$*"; exit 1; }
@@ -94,13 +97,13 @@ gcloud compute scp /tmp/ingenium.tar.gz "$VM":~/ingenium.tar.gz --zone "$ZONE" -
 say "A configurar e arrancar na VM (vai pedir as tuas chaves na primeira vez)"
 gcloud compute ssh "$VM" --zone "$ZONE" --quiet -- -t "
   set -e
+  # guarda o .env (segredos, só o root o lê) entre actualizações
+  if sudo test -f ~/ingenium/deploy/.env; then sudo cp -p ~/ingenium/deploy/.env /root/ingenium.env; fi
+  sudo rm -rf ~/ingenium
   mkdir -p ~/ingenium
-  # guarda o .env (segredos) entre actualizações
-  [ -f ~/ingenium/deploy/.env ] && cp ~/ingenium/deploy/.env /tmp/ingenium.env || true
-  find ~/ingenium -mindepth 1 -maxdepth 1 -exec rm -rf {} +
   tar -xzf ~/ingenium.tar.gz -C ~/ingenium
-  [ -f /tmp/ingenium.env ] && mv /tmp/ingenium.env ~/ingenium/deploy/.env || true
-  sudo VM_PUBLIC_IP=$IP bash ~/ingenium/deploy/vm-setup.sh
+  if sudo test -f /root/ingenium.env; then sudo mv /root/ingenium.env ~/ingenium/deploy/.env; fi
+  sudo VM_PUBLIC_IP=$IP RESET_KEYS=$RESET_KEYS bash ~/ingenium/deploy/vm-setup.sh
 "
 
 DASHED="${IP//./-}"
@@ -114,5 +117,6 @@ cat <<EOF
     NEXT_PUBLIC_API_URL = https://api.$DASHED.sslip.io
 
   Actualizar depois de um git push:   bash deploy/gcp-setup.sh --update
+  Mudar as chaves:                     bash deploy/gcp-setup.sh --keys
   Ver os logs:   gcloud compute ssh $VM --zone $ZONE -- 'cd ~/ingenium/deploy && sudo docker compose logs -f api'
 EOF
