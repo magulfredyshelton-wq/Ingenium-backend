@@ -22,8 +22,26 @@ IP="${VM_PUBLIC_IP:-$(curl -s -H 'Metadata-Flavor: Google' \
 DASHED="${IP//./-}"
 API_DOMAIN="api.$DASHED.sslip.io"
 
-ask()    { local v; read -rp "$1" v; printf '%s' "$v"; }
-secret() { local v; read -rsp "$1" v; echo >&2; printf '%s' "$v"; }
+ask() { local v; read -rp "$1" v; printf '%s' "$v"; }
+
+# Pede uma chave com confirmação do que chegou (sem mostrar o valor).
+#   $1 nome da variável no .env   $2 texto   $3 secreta? (1/0)   $4 obrigatória? (1/0)
+# Enter em branco mantém o valor que já estiver no .env.
+read_key() {
+  local name="$1" label="$2" hidden="$3" required="$4" current="" v
+  current="$(grep -m1 "^$name=" .env 2>/dev/null | sed -E 's/^[^=]+="?//; s/"$//' || true)"
+  [[ -n "$current" ]] && label="$label [Enter mantém o actual]"
+  while true; do
+    if [[ "$hidden" == "1" ]]; then read -rsp "$label: " v; echo >&2; else read -rp "$label: " v; fi
+    v="$(printf '%s' "$v" | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+    if [[ "$v" == "saltar" ]]; then v=""; break; fi
+    if [[ -z "$v" && -n "$current" ]]; then v="$current"; echo "   = mantém o actual" >&2; break; fi
+    if [[ -n "$v" ]]; then echo "   ✓ recebido (${#v} caracteres)" >&2; break; fi
+    if [[ "$required" == "0" ]]; then echo "   – fica em branco (opcional)" >&2; break; fi
+    echo "   ✗ vazio — cola outra vez (ou escreve saltar)" >&2
+  done
+  printf -v "$name" '%s' "$v"
+}
 
 # grava/actualiza KEY="valor" no .env (sem estragar caracteres especiais)
 set_env() {
@@ -39,16 +57,16 @@ set_env() {
 }
 
 prompt_keys() {
-  echo "As chaves que escreves/colas não aparecem no ecrã (é normal)."
-  echo "Deixa em branco o que não tiveres agora (podes repetir depois com: bash deploy/gcp-setup.sh --keys)."
+  echo "Cola cada chave e carrega em Enter. As secretas não aparecem no ecrã (é normal):"
+  echo "depois de cada uma aparece quantos caracteres chegaram."
   echo
-  GEMINI_API_KEY="$(secret 'Chave do Gemini (GEMINI_API_KEY): ')"
-  B2_PUBLIC_KEY_ID="$(ask 'Backblaze — keyID do bucket PÚBLICO: ')"
-  B2_PUBLIC_APP_KEY="$(secret 'Backblaze — applicationKey do bucket PÚBLICO: ')"
-  B2_PRIVATE_KEY_ID="$(ask 'Backblaze — keyID do bucket PRIVADO: ')"
-  B2_PRIVATE_APP_KEY="$(secret 'Backblaze — applicationKey do bucket PRIVADO: ')"
-  MAIL_USER="$(ask 'Gmail que envia os emails (ex.: ingenium@gmail.com): ')"
-  MAIL_PASSWORD="$(secret 'Palavra-passe de app desse Gmail (16 letras): ')"
+  read_key GEMINI_API_KEY      "Chave do Gemini (GEMINI_API_KEY)"                1 1
+  read_key B2_PUBLIC_KEY_ID    "Backblaze — keyID do bucket PÚBLICO"             0 1
+  read_key B2_PUBLIC_APP_KEY   "Backblaze — applicationKey do bucket PÚBLICO"    1 1
+  read_key B2_PRIVATE_KEY_ID   "Backblaze — keyID do bucket PRIVADO"             0 1
+  read_key B2_PRIVATE_APP_KEY  "Backblaze — applicationKey do bucket PRIVADO"    1 1
+  read_key MAIL_USER           "Gmail que envia os emails (opcional)"            0 0
+  read_key MAIL_PASSWORD       "Palavra-passe de app desse Gmail (opcional)"     1 0
   MAIL_PASSWORD="${MAIL_PASSWORD// /}"
 }
 
